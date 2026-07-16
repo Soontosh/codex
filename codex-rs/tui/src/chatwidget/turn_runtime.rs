@@ -9,6 +9,11 @@ const LEGACY_SAFETY_ACCESS_BLOCK_PREFIX: &str =
     "Invalid prompt: we've limited access to this content for safety reasons.";
 const BIO_POLICY_SAFETY_ACCESS_BLOCK_PREFIX: &str =
     "This content was flagged for possible biological risk.";
+const MAX_PET_REVIEW_LIFETIME: Duration = Duration::from_secs(3 * 60);
+
+pub(super) fn capped_pet_review_lifetime(duration: Duration) -> Duration {
+    duration.min(MAX_PET_REVIEW_LIFETIME)
+}
 
 fn is_safety_access_block_message(message: &str) -> bool {
     message.starts_with(LEGACY_SAFETY_ACCESS_BLOCK_PREFIX)
@@ -95,6 +100,17 @@ impl ChatWidget {
         duration_ms: Option<i64>,
         from_replay: bool,
     ) {
+        let pet_review_lifetime = capped_pet_review_lifetime(
+            duration_ms
+                .and_then(|duration_ms| u64::try_from(duration_ms).ok())
+                .map(Duration::from_millis)
+                .or_else(|| {
+                    self.turn_lifecycle
+                        .goal_status_active_turn_started_at
+                        .map(|started_at| started_at.elapsed())
+                })
+                .unwrap_or_default(),
+        );
         self.input_queue.submit_pending_steers_after_interrupt = false;
         // Use `last_agent_message` from the turn-complete notification as the copy
         // source only when no earlier item-level event (AgentMessageItem, plan
@@ -185,7 +201,11 @@ impl ChatWidget {
         self.unified_exec_wait_streak = None;
         if !from_replay {
             let body = Notification::agent_turn_preview(&notification_response);
-            self.set_ambient_pet_notification(crate::pets::PetNotificationKind::Review, body);
+            self.set_ambient_pet_notification_for_duration(
+                crate::pets::PetNotificationKind::Review,
+                body,
+                pet_review_lifetime,
+            );
         }
         self.request_redraw();
 

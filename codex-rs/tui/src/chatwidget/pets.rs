@@ -63,10 +63,34 @@ impl ChatWidget {
         }
     }
 
+    pub(super) fn set_ambient_pet_notification_for_duration(
+        &mut self,
+        kind: crate::pets::PetNotificationKind,
+        body: Option<String>,
+        lifetime: std::time::Duration,
+    ) {
+        if let Some(pet) = self.ambient_pet.as_mut() {
+            pet.set_notification_for_duration(kind, body, lifetime);
+        }
+    }
+
+    pub(super) fn clear_ambient_pet_notification(&mut self) {
+        if let Some(pet) = self.ambient_pet.as_mut() {
+            pet.clear_notification();
+        }
+    }
+
     pub(crate) fn ambient_pet_image_enabled(&self) -> bool {
         self.ambient_pet
             .as_ref()
             .is_some_and(crate::pets::AmbientPet::image_enabled)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ambient_pet_has_notification_for_tests(&self) -> bool {
+        self.ambient_pet
+            .as_ref()
+            .is_some_and(crate::pets::AmbientPet::has_notification_for_tests)
     }
 
     pub(crate) fn disable_ambient_pet_for_session(&mut self) {

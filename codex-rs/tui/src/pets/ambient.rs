@@ -38,7 +38,6 @@ const PET_TARGET_HEIGHT_PX: u16 = 75;
 const PET_COMPOSER_GAP_PX: u16 = 10;
 const TERMINAL_ROW_HEIGHT_PX: u16 = 15;
 
-const RUNNING_LIFETIME: Duration = Duration::from_secs(3 * 60);
 const FAILED_LIFETIME: Duration = Duration::from_secs(60 * 60);
 const WAITING_LIFETIME: Duration = Duration::from_secs(24 * 60 * 60);
 const REVIEW_LIFETIME: Duration = Duration::from_secs(7 * 24 * 60 * 60);
@@ -79,12 +78,12 @@ impl PetNotificationKind {
         }
     }
 
-    fn lifetime(self) -> Duration {
+    fn lifetime(self) -> Option<Duration> {
         match self {
-            Self::Running => RUNNING_LIFETIME,
-            Self::Waiting => WAITING_LIFETIME,
-            Self::Review => REVIEW_LIFETIME,
-            Self::Failed => FAILED_LIFETIME,
+            Self::Running => None,
+            Self::Waiting => Some(WAITING_LIFETIME),
+            Self::Review => Some(REVIEW_LIFETIME),
+            Self::Failed => Some(FAILED_LIFETIME),
         }
     }
 }
@@ -94,19 +93,30 @@ struct PetNotification {
     kind: PetNotificationKind,
     body: String,
     updated_at: Instant,
+    lifetime: Option<Duration>,
 }
 
 impl PetNotification {
     fn new(kind: PetNotificationKind, body: Option<String>) -> Self {
+        Self::new_with_lifetime(kind, body, kind.lifetime())
+    }
+
+    fn new_with_lifetime(
+        kind: PetNotificationKind,
+        body: Option<String>,
+        lifetime: Option<Duration>,
+    ) -> Self {
         Self {
             kind,
             body: body.unwrap_or_else(|| kind.fallback_body().to_string()),
             updated_at: Instant::now(),
+            lifetime,
         }
     }
 
     fn is_expired(&self, now: Instant) -> bool {
-        now.saturating_duration_since(self.updated_at) >= self.kind.lifetime()
+        self.lifetime
+            .is_some_and(|lifetime| now.saturating_duration_since(self.updated_at) >= lifetime)
     }
 }
 
@@ -180,6 +190,25 @@ impl AmbientPet {
         self.animation_started_at = Instant::now();
     }
 
+    pub(crate) fn set_notification_for_duration(
+        &mut self,
+        kind: PetNotificationKind,
+        body: Option<String>,
+        lifetime: Duration,
+    ) {
+        self.notification = Some(PetNotification::new_with_lifetime(
+            kind,
+            body,
+            Some(lifetime),
+        ));
+        self.animation_started_at = Instant::now();
+    }
+
+    pub(crate) fn clear_notification(&mut self) {
+        self.notification = None;
+        self.animation_started_at = Instant::now();
+    }
+
     pub(crate) fn image_enabled(&self) -> bool {
         self.support.protocol().is_some()
     }
@@ -193,6 +222,11 @@ impl AmbientPet {
         self.support = support;
     }
 
+    #[cfg(test)]
+    pub(crate) fn has_notification_for_tests(&self) -> bool {
+        self.notification.is_some()
+    }
+
     pub(crate) fn schedule_next_frame(&self) {
         if let Some(delay) = self.next_frame_delay() {
             self.frame_requester.schedule_frame_in(delay);
@@ -204,11 +238,8 @@ impl AmbientPet {
             return None;
         }
 
-        current_animation_frame(
-            self.current_animation()?,
-            self.animation_started_at.elapsed(),
-        )?
-        .delay
+        let animation = self.current_animation()?;
+        current_animation_frame(animation, self.animation_elapsed(animation))?.delay
     }
 
     /// Build an image draw request for the ambient pet anchored above the composer.
@@ -289,7 +320,7 @@ impl AmbientPet {
             .animations
             .get(animation_name)
             .or_else(|| self.pet.animations.get("idle"))?;
-        if animation.loop_start.is_none() {
+        if animation.loop_start.is_none() && !self.should_repeat_current_animation() {
             let elapsed = self.animation_started_at.elapsed();
             if elapsed >= animation.total_duration()
                 && let Some(fallback) = self.pet.animations.get(&animation.fallback)
@@ -300,12 +331,36 @@ impl AmbientPet {
         Some(animation)
     }
 
+    fn should_repeat_current_animation(&self) -> bool {
+        self.visible_notification(Instant::now()).is_some()
+    }
+
+    fn animation_elapsed(&self, animation: &Animation) -> Duration {
+        let elapsed = self.animation_started_at.elapsed();
+        if !self.should_repeat_current_animation() || animation.loop_start == Some(0) {
+            return elapsed;
+        }
+
+        let repeat_end = animation
+            .loop_start
+            .filter(|loop_start| *loop_start > 0)
+            .unwrap_or(animation.frames.len());
+        let repeat_nanos = animation.frames[..repeat_end]
+            .iter()
+            .map(|frame| frame.duration.as_nanos())
+            .sum::<u128>();
+        if repeat_nanos == 0 {
+            return elapsed;
+        }
+        nanos_to_duration(elapsed.as_nanos() % repeat_nanos)
+    }
+
     fn current_frame_path(&self) -> Option<PathBuf> {
         let sprite_index = self
             .current_animation()
             .and_then(|animation| {
                 if self.animations_enabled {
-                    current_animation_frame(animation, self.animation_started_at.elapsed())
+                    current_animation_frame(animation, self.animation_elapsed(animation))
                         .map(|frame| frame.sprite_index)
                 } else {
                     animation.frames.first().map(|frame| frame.sprite_index)
@@ -503,6 +558,100 @@ mod tests {
     }
 
     #[test]
+    fn running_notification_does_not_expire() {
+        let notification = PetNotification::new(PetNotificationKind::Running, /*body*/ None);
+        let much_later = notification
+            .updated_at
+            .checked_add(Duration::from_secs(365 * 24 * 60 * 60))
+            .unwrap();
+
+        assert!(!notification.is_expired(much_later));
+    }
+
+    #[test]
+    fn non_running_notifications_still_expire() {
+        for kind in [
+            PetNotificationKind::Waiting,
+            PetNotificationKind::Review,
+            PetNotificationKind::Failed,
+        ] {
+            let notification = PetNotification::new(kind, /*body*/ None);
+            let expires_at = notification.updated_at + kind.lifetime().unwrap();
+
+            assert!(notification.is_expired(expires_at));
+        }
+    }
+
+    #[test]
+    fn notification_can_use_a_task_specific_lifetime() {
+        let lifetime = Duration::from_secs(42);
+        let notification = PetNotification::new_with_lifetime(
+            PetNotificationKind::Review,
+            /*body*/ None,
+            Some(lifetime),
+        );
+        let just_before_expiry = notification.updated_at + lifetime - Duration::from_nanos(1);
+        let expires_at = notification.updated_at + lifetime;
+
+        assert!(!notification.is_expired(just_before_expiry));
+        assert!(notification.is_expired(expires_at));
+    }
+
+    #[test]
+    fn persistent_status_repeats_active_frames_instead_of_idle_tail() {
+        let mut pet = test_ambient_pet(
+            FrameRequester::test_dummy(),
+            /*animations_enabled*/ true,
+        );
+        pet.pet.animations.insert(
+            "running".to_string(),
+            Animation {
+                frames: vec![
+                    AnimationFrame {
+                        sprite_index: 0,
+                        duration: Duration::from_millis(/*millis*/ 10),
+                    },
+                    AnimationFrame {
+                        sprite_index: 1,
+                        duration: Duration::from_millis(/*millis*/ 10),
+                    },
+                    AnimationFrame {
+                        sprite_index: 0,
+                        duration: Duration::from_millis(/*millis*/ 10),
+                    },
+                ],
+                loop_start: Some(/*loop_start*/ 2),
+                fallback: "idle".to_string(),
+            },
+        );
+        pet.set_notification(PetNotificationKind::Running, /*body*/ None);
+        pet.animation_started_at = Instant::now() - Duration::from_millis(/*millis*/ 35);
+
+        assert_eq!(pet.current_frame_path(), Some(PathBuf::from("frame-1.png")));
+        assert!(pet.next_frame_delay().is_some());
+    }
+
+    #[test]
+    fn persistent_status_repeats_a_non_looping_custom_animation() {
+        let mut pet = test_ambient_pet(
+            FrameRequester::test_dummy(),
+            /*animations_enabled*/ true,
+        );
+        let mut review = test_animation();
+        review.loop_start = None;
+        pet.pet.animations.insert("review".to_string(), review);
+        pet.set_notification_for_duration(
+            PetNotificationKind::Review,
+            /*body*/ None,
+            Duration::from_secs(42),
+        );
+        pet.animation_started_at = Instant::now() - Duration::from_millis(/*millis*/ 25);
+
+        assert_eq!(pet.current_frame_path(), Some(PathBuf::from("frame-0.png")));
+        assert!(pet.next_frame_delay().is_some());
+    }
+
+    #[test]
     fn animation_frame_uses_per_frame_duration() {
         let animation = test_animation();
 
@@ -524,5 +673,19 @@ mod tests {
 
         assert_eq!(pet.current_frame_path(), Some(PathBuf::from("frame-0.png")));
         assert_eq!(pet.next_frame_delay(), None);
+    }
+
+    #[test]
+    fn clearing_notification_returns_pet_to_idle_state() {
+        let mut pet = test_ambient_pet(
+            FrameRequester::test_dummy(),
+            /*animations_enabled*/ true,
+        );
+        pet.set_notification(PetNotificationKind::Running, /*body*/ None);
+
+        pet.clear_notification();
+
+        assert!(pet.notification.is_none());
+        assert_eq!(pet.current_frame_path(), Some(PathBuf::from("frame-0.png")));
     }
 }

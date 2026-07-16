@@ -2503,6 +2503,39 @@ async fn ambient_pet_hides_notification_text_overlay() {
     }
 }
 
+#[tokio::test]
+#[serial]
+async fn interrupt_clears_running_ambient_pet_notification() {
+    let (mut chat, _rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
+    enable_test_ambient_pet(&mut chat);
+    chat.on_task_started();
+    assert!(chat.ambient_pet_has_notification_for_tests());
+
+    chat.on_interrupted_turn(TurnAbortReason::Interrupted);
+
+    assert!(!chat.ambient_pet_has_notification_for_tests());
+}
+
+#[test]
+fn completion_animation_matches_short_task_duration() {
+    let duration = std::time::Duration::from_secs(42);
+
+    assert_eq!(
+        crate::chatwidget::turn_runtime::capped_pet_review_lifetime(duration),
+        duration,
+    );
+}
+
+#[test]
+fn completion_animation_is_capped_at_three_minutes() {
+    assert_eq!(
+        crate::chatwidget::turn_runtime::capped_pet_review_lifetime(
+            std::time::Duration::from_secs(10 * 60),
+        ),
+        std::time::Duration::from_secs(3 * 60),
+    );
+}
+
 // Snapshot test: status widget + approval modal active together
 // The modal takes precedence visually; this captures the layout with a running
 // task (status indicator active) while an approval request is shown.
